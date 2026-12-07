@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0
+
+- `teamwork-send`: done gate. A task's `gate` command (with optional `gate_dir`) in `budgets.json` runs on a worker's `STATUS DONE`; failure exits 3, logs `gated`, and does not use the budget. A passing DONE carries `[gate passed: <cmd>]`.
+- `teamwork-send`: `mkdir` lock around checks, send, and ledger append; concurrent senders can no longer overshoot a budget. Stale locks from dead senders are taken over.
+- `teamwork` skill: worker shell denies for `ledger.jsonl`, `budgets.json`, `members.json`, `.ledger.lock`; worker instructions handle exit 3; brief template names the gate.
+- Tests: `test-gate.sh`, `test-lock.sh`.
+
 ## 0.2.2
 
 - `delegate`: planner offers at most 5 models suited to the task, with a reason each, instead of every model on the instance.

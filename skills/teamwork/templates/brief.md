@@ -17,6 +17,7 @@ Feature: <feature>. Repository: <path>. Branch: <branch> from <integration branc
 ## Commands
 - test: `<command>`
 - lint/typecheck: `<command>`
+- done gate: `<gate command from budgets.json, or none>` (runs automatically on STATUS DONE; run it yourself first)
 
 ## Report
 Write to `<FEAT>/reports/<task>.md`.

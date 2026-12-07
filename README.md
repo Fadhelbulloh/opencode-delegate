@@ -86,6 +86,8 @@ Every message between sessions goes through `bin/teamwork-send`. It refuses, log
 | `REVIEW` messages per task | 1 |
 | `REVIEW_VERIFY` messages per task | 1 |
 
+A task in `budgets.json` may also set `gate` (a shell command) and `gate_dir`. A worker's `STATUS DONE` runs the gate first; if it fails, the script prints its output, logs `gated`, and exits 3 so the worker fixes the root cause and sends again. Gated attempts do not use the budget. Sends hold a lock (`.ledger.lock`) from the checks to the ledger append, so concurrent workers cannot overshoot a budget.
+
 On refusal the worker stops and marks its report `BLOCKED` or `PAUSED`. Only you can raise a budget; main records your decision in `budgets.json`. Review is one consolidated pass, one fix round, one verification; anything still open comes back to you with three options: one more round, accept with disclosed findings, stop.
 
 What this gives: only `REQUEST` can be answered, and only once; every other type ends the thread. A task has a fixed number of messages, and reaching it pauses the task for you. Nothing creates sessions, re-sends, or re-opens budgets without a user action. The limits are checked by a script against a ledger, not by the model's judgement.
@@ -159,8 +161,9 @@ The planner reads `opencode api model.list` on your instance and offers at most 
 - Senders are not authenticated. Any local process can post to any session.
 - No timeout daemon. A request nobody answers is shown as stale by `teamwork-status` when main next looks, not acted on.
 - `teamwork-send` can be bypassed by a deliberate direct call to the local service. The `deny` rules block the plain CLI path only.
-- Ledger appends are not locked. Two sends in the same instant can both pass the checks, so a budget can be overshot by the number of concurrent senders; the tests do not cover that.
-- Edit `deny` rules do not cover shell writes. A worker that truncates `ledger.jsonl` or edits `budgets.json` from the shell resets its limits; that is a deliberate bypass, not an accident, and `tasks.md` keeps main's own record.
+- The ledger lock is a `mkdir` lock with a 30-second wait; a lock left by a killed sender is taken over when its pid is gone. Refusals before the lock are appended without it.
+- Workers get shell `deny` rules for commands naming `ledger.jsonl`, `budgets.json`, `members.json`, or `.ledger.lock`. Indirect writes (variables, scripts) still get through; that is a deliberate bypass, and `tasks.md` keeps main's own record.
+- The done gate runs with the worker's permissions and has no timeout. It proves the check passed at send time, not that the worker committed that exact tree.
 - The `edit` rules list both absolute and location-relative paths. Both forms were denied as expected on OpenCode v2.0.28; which one the matcher uses was not isolated.
 - The worker needs shell access to run `opencode api`.
 - `delegate` alone has no thread manager. Keep one open question per worker at a time.
