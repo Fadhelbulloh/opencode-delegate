@@ -6,7 +6,8 @@
 # Usage:
 #   teamwork-send --feature <dir> --to <session> --type REQUEST|REPLY|STATUS|REVIEW|REVIEW_VERIFY
 #                 [--task <t>] [--re <msg>] [--status DONE|FAILED|BLOCKED|INFO] [--msg <id>] --body <text|->
-# Sender is $OPENCODE_SESSION_ID. Exit 0 sent, 2 refused, 1 usage/error.
+# Sender is $OPENCODE_SESSION_ID. Exit 0 sent, 2 refused, 3 done-gate failed (fix and resend), 1 usage/error.
+# budgets.json per task may set "gate" (shell command) and "gate_dir"; STATUS DONE runs it first.
 
 set -u
 
@@ -89,47 +90,90 @@ MEMBER_TASK=$(printf '%s' "$MEMBERSHIP" | jq -r '.task // empty')
 [ -n "$MEMBER_TASK" ] && TASK=$MEMBER_TASK
 [ -n "$TASK" ] || usage "--task required for main"
 
-# --- threading (sent lines only) ---
-[ -f "$LEDGER" ] || : > "$LEDGER"
-SENT=$(jq -sc '[.[] | select(.result == "sent")]' "$LEDGER" 2>/dev/null) || refuse "ledger.jsonl unreadable"
-q() { printf '%s' "$SENT" | jq -e "$@" >/dev/null; }
+# --- threading and budgets (sent lines only) ---
+# Run once before the gate (cheap refusals first) and again under the ledger lock.
+checks() {
+  [ -f "$LEDGER" ] || : > "$LEDGER"
+  SENT=$(jq -sc '[.[] | select(.result == "sent")]' "$LEDGER" 2>/dev/null) || refuse "ledger.jsonl unreadable"
+  q() { printf '%s' "$SENT" | jq -e "$@" >/dev/null; }
 
-! q --arg m "$MSG" 'any(.[]; .msg == $m)' || refuse "duplicate msg id"
+  ! q --arg m "$MSG" 'any(.[]; .msg == $m)' || refuse "duplicate msg id"
 
-if [ "$TYPE" = REPLY ]; then
-  [ "$RE" != - ] || refuse "reply needs --re"
-  ORIG=$(printf '%s' "$SENT" | jq -c --arg m "$RE" '[.[] | select(.msg == $m)][0]')
-  [ "$ORIG" != null ] || refuse "no open request $RE for you"
-  OTYPE=$(printf '%s' "$ORIG" | jq -r .type)
-  [ "$OTYPE" = REQUEST ] || refuse "cannot reply to $OTYPE"
-  [ "$(printf '%s' "$ORIG" | jq -r .to)" = "$FROM" ] || refuse "no open request $RE for you"
-  [ "$(printf '%s' "$ORIG" | jq -r .from)" = "$TO" ] || refuse "reply must go to requester"
-  ! q --arg m "$RE" 'any(.[]; .type == "REPLY" and .re == $m)' || refuse "request already answered"
+  if [ "$TYPE" = REPLY ]; then
+    [ "$RE" != - ] || refuse "reply needs --re"
+    ORIG=$(printf '%s' "$SENT" | jq -c --arg m "$RE" '[.[] | select(.msg == $m)][0]')
+    [ "$ORIG" != null ] || refuse "no open request $RE for you"
+    OTYPE=$(printf '%s' "$ORIG" | jq -r .type)
+    [ "$OTYPE" = REQUEST ] || refuse "cannot reply to $OTYPE"
+    [ "$(printf '%s' "$ORIG" | jq -r .to)" = "$FROM" ] || refuse "no open request $RE for you"
+    [ "$(printf '%s' "$ORIG" | jq -r .from)" = "$TO" ] || refuse "reply must go to requester"
+    ! q --arg m "$RE" 'any(.[]; .type == "REPLY" and .re == $m)' || refuse "request already answered"
+  fi
+
+  if [ "$TYPE" = REQUEST ]; then
+    ! q --arg f "$FROM" --arg t "$TO" '
+      [.[] | select(.type == "REQUEST" and .from == $f and .to == $t) | .msg] as $open
+      | [.[] | select(.type == "REPLY") | .re] as $closed
+      | any($open[]; . as $m | ($closed | index($m)) == null)' || refuse "open request to recipient exists"
+  fi
+  # --- budgets ---
+  BUDGET=$(jq -c --arg t "$TASK" '.[$t] // "none"' "$FEATURE/budgets.json" 2>/dev/null) || BUDGET=
+  [ -n "$BUDGET" ] || refuse "budgets.json unreadable"
+  [ "$BUDGET" != '"none"' ] || refuse "no budget for task $TASK"
+  USED=$(printf '%s' "$SENT" | jq --arg t "$TASK" '[.[] | select(.task == $t)] | length')
+  MAX=$(printf '%s' "$BUDGET" | jq '.messages // 24')
+  [ "$USED" -lt "$MAX" ] || refuse "task budget exhausted ($USED/$MAX)"
+  case $TYPE in
+    REVIEW|REVIEW_VERIFY)
+      [ "$TYPE" = REVIEW ] && KEY=review || KEY=verify
+      RUSED=$(printf '%s' "$SENT" | jq --arg t "$TASK" --arg ty "$TYPE" '[.[] | select(.task == $t and .type == $ty)] | length')
+      RMAX=$(printf '%s' "$BUDGET" | jq ".$KEY // 1")
+      [ "$RUSED" -lt "$RMAX" ] || refuse "$KEY budget exhausted" ;;
+  esac
+}
+
+# --- ledger lock: one sender at a time from checks to append ---
+LOCK="$FEATURE/.ledger.lock"
+lock() {
+  _n=0
+  until mkdir "$LOCK" 2>/dev/null; do
+    _pid=$(cat "$LOCK/pid" 2>/dev/null)
+    if [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null; then
+      rm -rf "$LOCK"; continue
+    fi
+    _n=$((_n + 1))
+    [ "$_n" -lt 300 ] || { printf 'teamwork-send: ledger locked by pid %s for 30s\n' "$_pid" >&2; exit 1; }
+    sleep 0.1
+  done
+  echo $$ > "$LOCK/pid"
+  trap 'rm -rf "$LOCK"' EXIT
+  trap 'exit 1' INT TERM HUP
+}
+
+checks
+
+# --- done gate: STATUS DONE from a member runs the task's gate command first ---
+GATE_NOTE=
+if [ "$TYPE" = STATUS ] && [ "$SUBSTATUS" = DONE ] && [ "$ROLE" != main ]; then
+  GATE=$(printf '%s' "$BUDGET" | jq -r '.gate // empty')
+  if [ -n "$GATE" ]; then
+    GATE_DIR=$(printf '%s' "$BUDGET" | jq -r '.gate_dir // empty')
+    OUT=$( { [ -z "$GATE_DIR" ] || cd "$GATE_DIR"; } && sh -c "$GATE" 2>&1 ); GRC=$?
+    if [ "$GRC" != 0 ]; then
+      lock; ledger gated "gate failed (exit $GRC)"
+      printf '%s\n' "$OUT" | tail -n 80 >&2
+      printf 'teamwork-send: gate failed (exit %s): %s\nFix the root cause above, re-run it, then send DONE again. Not counted against the budget.\n' "$GRC" "$GATE" >&2
+      exit 3
+    fi
+    GATE_NOTE=$(printf '\n[gate passed: %s]' "$GATE")
+  fi
 fi
 
-if [ "$TYPE" = REQUEST ]; then
-  ! q --arg f "$FROM" --arg t "$TO" '
-    [.[] | select(.type == "REQUEST" and .from == $f and .to == $t) | .msg] as $open
-    | [.[] | select(.type == "REPLY") | .re] as $closed
-    | any($open[]; . as $m | ($closed | index($m)) == null)' || refuse "open request to recipient exists"
-fi
-# --- budgets ---
-BUDGET=$(jq -c --arg t "$TASK" '.[$t] // "none"' "$FEATURE/budgets.json" 2>/dev/null) || BUDGET=
-[ -n "$BUDGET" ] || refuse "budgets.json unreadable"
-[ "$BUDGET" != '"none"' ] || refuse "no budget for task $TASK"
-USED=$(printf '%s' "$SENT" | jq --arg t "$TASK" '[.[] | select(.task == $t)] | length')
-MAX=$(printf '%s' "$BUDGET" | jq '.messages // 24')
-[ "$USED" -lt "$MAX" ] || refuse "task budget exhausted ($USED/$MAX)"
-case $TYPE in
-  REVIEW|REVIEW_VERIFY)
-    [ "$TYPE" = REVIEW ] && KEY=review || KEY=verify
-    RUSED=$(printf '%s' "$SENT" | jq --arg t "$TASK" --arg ty "$TYPE" '[.[] | select(.task == $t and .type == $ty)] | length')
-    RMAX=$(printf '%s' "$BUDGET" | jq ".$KEY // 1")
-    [ "$RUSED" -lt "$RMAX" ] || refuse "$KEY budget exhausted" ;;
-esac
+lock
+checks
 
 HEADER="[tw msg=$MSG feature=$NAME task=$TASK from=$FROM to=$TO type=$HEADER_TYPE re=$RE]"
-TEXT=$(printf '%s\n%s' "$HEADER" "$BODY")
+TEXT=$(printf '%s\n%s%s' "$HEADER" "$BODY" "$GATE_NOTE")
 DATA=$(jq -nc --arg t "$TEXT" '{text:$t,delivery:"queue"}')
 
 if opencode api session.prompt --param "sessionID=$TO" --data "$DATA" >/dev/null; then
